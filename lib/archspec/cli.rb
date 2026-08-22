@@ -176,7 +176,7 @@ module ArchSpec
       end
 
       formatter.print(output, graph: graph, diagnostics: diagnostics)
-      diagnostics.empty? ? 0 : 1
+      diagnostics.reject(&:predates_rule?).empty? ? 0 : 1
     end
 
     # Compares receipts before anything else: two snapshots that were not

@@ -261,7 +261,7 @@ module ArchSpec
     RESOLVED_ROOTS = %w[Object BasicObject].freeze
 
     attr_reader :root, :files, :constants, :edges, :components, :facts_files
-    attr_accessor :facts_directory, :ignored_files
+    attr_accessor :facts_directory, :ignored_files, :dating_note
 
     def initialize(root)
       @root = File.expand_path(root)
@@ -276,6 +276,18 @@ module ArchSpec
       @facts_origins = {}.compare_by_identity
       @ignored_files = []
       @census = nil
+      @public_names = Hash.new { |hash, key| hash[key] = Set.new }
+      @dating_note = nil
+    end
+
+    # Records the names a component declares public, so a cut can name the
+    # public face of a component a private reference should go through.
+    def declare_public(component, names)
+      @public_names[component.to_sym].merge(names.map { |name| normalize_constant(name) })
+    end
+
+    def public_names_for(component)
+      @public_names[component.to_sym]
     end
 
     def add_file(path:, parse_errors:, suppressions: [])
