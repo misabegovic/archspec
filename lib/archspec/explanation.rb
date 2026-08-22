@@ -234,7 +234,7 @@ module ArchSpec
       return :facts if graph.facts_file_for(edge)
 
       resolution = graph.resolve_edge(edge)
-      return :"ancestry via #{resolution.ancestor}" if resolution.determination == :ancestry
+      return :"#{resolution.name} via #{resolution.ancestor}" if resolution.determination == :ancestry
 
       resolution.determination
     end
