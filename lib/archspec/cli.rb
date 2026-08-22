@@ -8,7 +8,7 @@ module ArchSpec
   # dispatches the +init+, +check+, +explain+, and +version+ subcommands.
   #
   #   archspec init
-  #   archspec check [PATHS...] [--config PATH] [--format text|json] [--update-todo]
+  #   archspec check [PATHS...] [--config PATH] [--format text|json] [--update-todo] [--housekeeping]
   #   archspec explain PATH_OR_CONSTANT
   #   archspec reflect [--config PATH] [--output PATH]
   #
@@ -104,6 +104,7 @@ module ArchSpec
         config: CONFIG_FILE,
         format: 'text',
         update_todo: false,
+        housekeeping: false,
         help: false
       }
 
@@ -113,6 +114,9 @@ module ArchSpec
         opts.on('--format FORMAT', 'Output text or json') { |value| options[:format] = value }
         opts.on('--update-todo', 'Replace the configured todo with current violations') do
           options[:update_todo] = true
+        end
+        opts.on('--housekeeping', 'Report unused suppressions and stale todo entries as violations') do
+          options[:housekeeping] = true
         end
         opts.on('-h', '--help', 'Show this help') { options[:help] = true }
       end
@@ -124,13 +128,14 @@ module ArchSpec
       end
 
       raise Error, 'cannot combine --update-todo with path arguments' if options[:update_todo] && argv.any?
+      raise Error, 'cannot combine --update-todo with --housekeeping' if options[:update_todo] && options[:housekeeping]
 
       formatter = formatter_for(options[:format])
       definition, root = load_definition(options[:config])
       graph = Analyzer.analyze(definition, root: root)
       todo_path = todo_path_for(definition, root)
       todo = options[:update_todo] ? Todo.empty(root: root) : Todo.load(todo_path, root: root)
-      diagnostics = Evaluator.evaluate(definition, graph, todo: todo)
+      diagnostics = Evaluator.evaluate(definition, graph, todo: todo, housekeeping: options[:housekeeping])
       diagnostics = scope_to_paths(diagnostics, argv, root)
 
       if options[:update_todo]
@@ -264,7 +269,7 @@ module ArchSpec
       when 'init'
         'Usage: archspec init [PATH] [--force]'
       when 'check'
-        'Usage: archspec check [PATHS...] [--config PATH] [--format text|json] [--update-todo]'
+        'Usage: archspec check [PATHS...] [--config PATH] [--format text|json] [--update-todo] [--housekeeping]'
       when 'explain'
         'Usage: archspec explain PATH_OR_CONSTANT [--config PATH]'
       when 'reflect'
@@ -275,7 +280,7 @@ module ArchSpec
         <<~TEXT
           Usage:
             archspec init [PATH] [--force]
-            archspec check [PATHS...] [--config PATH] [--format text|json] [--update-todo]
+            archspec check [PATHS...] [--config PATH] [--format text|json] [--update-todo] [--housekeeping]
             archspec explain PATH_OR_CONSTANT [--config PATH]
             archspec reflect [--config PATH] [--output PATH]
             archspec version
