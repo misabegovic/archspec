@@ -1,11 +1,13 @@
 # frozen_string_literal: true
 
+require 'digest'
 require 'fileutils'
 require 'pathname'
 require 'set'
 
 require_relative 'error'
 require_relative 'facts'
+require_relative 'snapshot'
 require_relative 'version'
 
 module ArchSpec
@@ -16,12 +18,16 @@ module ArchSpec
   # that boundary answered. The same discipline covers what else Rubydex
   # states about the workspace: a superclass or mixin the parser has none
   # for, a method it did not see defined, and a call whose receiver Rubydex
-  # resolved to a constant. Only <tt>archspec reflect --rubydex</tt> loads the
-  # gem, and +check+ merges the file it writes like any other.
+  # resolved to a constant. The gem loads only from
+  # <tt>archspec reflect --rubydex</tt> or a check whose architecture file
+  # declares <tt>resolver :rubydex</tt>; the latter merges the same facts in
+  # memory and sets every answer beside the parser's.
   module Rubydex
     extend self
 
     PRODUCER = 'archspec-rubydex'
+    INDEX_PRODUCER = 'archspec-rubydex-index'
+    RESOLVER_LABEL = "#{PRODUCER} (resolver)"
     WORKSPACE = 'rubydex-workspace'
     GEM = 'rubydex-gem'
     SINGLETON_SUFFIX = /::<[^>]+>\z/
@@ -33,13 +39,40 @@ module ArchSpec
     MIXIN_KINDS = { 'Rubydex::Include' => 'includes', 'Rubydex::Prepend' => 'prepends',
                     'Rubydex::Extend' => 'extends' }.freeze
 
-    def run(graph, output:, root:)
-      found = index(root)
-      facts = facts_for(graph, found[:resolutions], misses: found[:misses], engine_version: ::Rubydex::VERSION,
-                        ancestry: found[:ancestry], definitions: found[:definitions], calls: found[:calls])
+    def run(graph, output:, root:, cache_directory: nil)
+      facts, = resolve(graph, root: root, cache_directory: cache_directory)
       FileUtils.mkdir_p(File.dirname(output))
       Facts.write(output, commit: Facts.commit_for(root), dirty: Facts.dirty?(root), **facts)
       facts
+    end
+
+    # The facts a check merges when the resolver is declared: the same file
+    # reflect writes, built in memory, with every answer Rubydex gave recorded
+    # on the graph so each parser edge can be read beside it.
+    def facts_file(graph, root:, cache_directory: nil)
+      facts, found, cache, seconds = resolve(graph, root: root, cache_directory: cache_directory)
+      graph.record_resolver('rubydex', answers_by_line(graph, found[:resolutions]), cache: cache, seconds: seconds,
+                                       resolver_only: facts[:references].size)
+      Facts.built(label: RESOLVER_LABEL, **facts)
+    end
+
+    # Indexes the workspace and its bundle, or reads the index kept from an
+    # identical tree and bundle, and turns the answers into facts the parser
+    # did not already have.
+    def resolve(graph, root:, cache_directory: nil)
+      started = Process.clock_gettime(Process::CLOCK_MONOTONIC)
+      load_gem
+      gemfile = File.join(root, 'Gemfile')
+      raise Error, "no Gemfile at #{root}; reflect --rubydex indexes an application and its bundle" unless File.exist?(gemfile)
+
+      lockfile = bundle!(root)
+      cached = cache_directory && cache_path(cache_directory, root, lockfile, graph)
+      found = cached ? read_index(cached, root) : nil
+      cache = found ? 'hit' : 'miss'
+      found ||= index(root).tap { |indexed| write_index(cached, indexed) if cached }
+      facts = facts_for(graph, found[:resolutions], misses: found[:misses], engine_version: found[:engine_version],
+                        ancestry: found[:ancestry], definitions: found[:definitions], calls: found[:calls])
+      [facts, found, cache, Process.clock_gettime(Process::CLOCK_MONOTONIC) - started]
     end
 
     # Turns Rubydex resolutions into references the parser did not already
@@ -180,18 +213,13 @@ module ArchSpec
     end
 
     def index(root)
-      load_gem
-      gemfile = File.join(root, 'Gemfile')
-      raise Error, "no Gemfile at #{root}; reflect --rubydex indexes an application and its bundle" unless File.exist?(gemfile)
-
-      bundle!(root)
       graph = Dir.chdir(root) do
         built = ::Rubydex::Graph.new
         built.index_workspace
         built.resolve
         built
       end
-      collect(graph, File.expand_path(root))
+      collect(graph, File.expand_path(root)).merge(engine_version: ::Rubydex::VERSION)
     rescue StandardError => e
       raise e if e.is_a?(Error)
 
@@ -201,9 +229,101 @@ module ArchSpec
     def bundle!(root)
       require 'bundler'
       locked = Dir.chdir(root) { ::Bundler.locked_gems }
-      return if locked
+      return Dir.chdir(root) { ::Bundler.default_lockfile.to_s } if locked
 
       raise Error, "no Gemfile.lock at #{root}; reflect --rubydex indexes the locked bundle, never the workspace alone"
+    end
+
+    # The index is kept as a facts file of every answer, keyed by the locked
+    # bundle, the two versions and the parsed set, so an unchanged tree costs
+    # a read and any change to tree or bundle indexes again.
+    def cache_path(directory, root, lockfile, graph)
+      key = Digest::SHA256.hexdigest([File.read(lockfile), ::Rubydex::VERSION, VERSION,
+                                      Snapshot.parsed_set_digest(graph)].join("\0"))[0, 24]
+      File.join(File.expand_path(directory, root), "rubydex-#{key}.yml")
+    end
+
+    # The index is written twice: as the facts file anyone can read, and as a
+    # payload beside it that loads in a fraction of the time, which is what a
+    # warm check reads. The facts file is the record when the two disagree.
+    def write_index(path, found)
+      FileUtils.mkdir_p(File.dirname(path))
+      ignore = File.join(File.dirname(File.dirname(path)), '.gitignore')
+      File.write(ignore, "*\n") unless File.exist?(ignore)
+      File.binwrite(payload_path(path), Marshal.dump(found))
+      Facts.write(
+        path,
+        producer: INDEX_PRODUCER,
+        producer_version: "#{VERSION} rubydex #{found[:engine_version]}",
+        commit: nil,
+        dirty: false,
+        references: found[:resolutions].map do |entry|
+          FactsReference.new(owner: entry.file, file: entry.file, line: entry.line, target: entry.target, macro: nil,
+                             name: nil, determination: entry.in_workspace ? WORKSPACE : GEM)
+        end,
+        generated_methods: [],
+        ancestry: found[:ancestry].map do |entry|
+          FactsAncestry.new(owner: entry.owner, kind: entry.kind, target: entry.target, file: entry.file,
+                            line: entry.line, determination: entry.in_workspace ? WORKSPACE : GEM)
+        end,
+        definitions: found[:definitions].map do |entry|
+          FactsDefinition.new(owner: entry.owner, name: entry.name, scope: entry.scope, visibility: entry.visibility,
+                              file: entry.file, line: entry.line, determination: WORKSPACE)
+        end,
+        calls: found[:calls].map do |entry|
+          FactsCall.new(owner: entry.file, file: entry.file, line: entry.line, method: entry.method,
+                        receiver: entry.receiver, determination: entry.in_workspace ? WORKSPACE : GEM)
+        end,
+        misses: found[:misses]
+      )
+    end
+
+    def payload_path(path)
+      path.delete_suffix('.yml') + '.marshal'
+    end
+
+    def read_index(path, root)
+      return nil unless File.exist?(path)
+
+      payload = payload_path(path)
+      if File.exist?(payload)
+        found = Marshal.load(File.binread(payload))
+        return found if found.is_a?(Hash) && found.key?(:resolutions)
+      end
+      file = Facts.load_file(path, root: File.expand_path(root))
+      {
+        resolutions: file.references.map do |entry|
+          Resolution.new(file: entry.file, line: entry.line, target: entry.target,
+                         in_workspace: entry.determination == WORKSPACE)
+        end,
+        ancestry: file.ancestry.map do |entry|
+          Ancestry.new(owner: entry.owner, kind: entry.kind, target: entry.target, file: entry.file, line: entry.line,
+                       in_workspace: entry.determination == WORKSPACE)
+        end,
+        definitions: file.definitions.map do |entry|
+          Definition.new(owner: entry.owner, name: entry.name, scope: entry.scope, visibility: entry.visibility,
+                         file: entry.file, line: entry.line)
+        end,
+        calls: file.calls.map do |entry|
+          Call.new(file: entry.file, line: entry.line, method: entry.method, receiver: entry.receiver,
+                   in_workspace: entry.determination == WORKSPACE)
+        end,
+        misses: file.misses,
+        engine_version: file.producer_version.split.last
+      }
+    end
+
+    # Every answer Rubydex gave for a line the parser read, apart from the
+    # name the line declares and +self+, which are no reference at all.
+    def answers_by_line(graph, resolutions)
+      resolutions.each_with_object(Hash.new { |hash, key| hash[key] = [] }) do |resolution, answers|
+        path = File.expand_path(resolution.file, graph.root)
+        next unless graph.files.key?(path)
+        next if declared_at?(graph, path, resolution.line, resolution.target)
+        next if owner_for(graph, path, resolution.line) == graph.resolve_constant_reference("::#{resolution.target}")
+
+        answers[[path, resolution.line]] << resolution.target
+      end
     end
 
     def load_gem
@@ -337,9 +457,13 @@ module ArchSpec
       :disagreed
     end
 
+    # The name a line declares, and every namespace on the way to it: writing
+    # <tt>module Billing::Invoices</tt> names Billing without depending on it.
     def declared_at?(graph, path, line, target)
+      wanted = graph.resolve_constant_reference("::#{target}")
       graph.constants_for_path(path).any? do |constant|
-        constant.location.line == line && constant.name == graph.resolve_constant_reference("::#{target}")
+        constant.location.line == line &&
+          (constant.name == wanted || constant.name.start_with?("#{wanted}::"))
       end
     end
 
